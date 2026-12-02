@@ -416,11 +416,6 @@
     try {
       const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
       if (saved && typeof saved === "object") {
-        // One-time fix: if #35 was saved on plot_plan, move only #35 back to 35_38_L2
-        if (saved[35] && saved[35].map === "plot_plan") {
-          saved[35] = { map: "35_38_L2", mx: 8, my: 58 };
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(saved));
-        }
         STATIONS.forEach(s => {
           if (saved[s.id]) {
             s.map = saved[s.id].map;
@@ -431,102 +426,179 @@
       }
     } catch {}
 
-    let currentIdx = 0;       // 0..106 index into STATIONS
+    let currentIdx = 0;       // index into STATIONS
     let activeZone = "all";
     let activeMapId = STATIONS[0].map;
     let editPinMode = false;
     let autoRotate = false;
 
-    // Camera angles (radians / degrees)
-    let yaw = 0, pitch = 0, fov = 75;
-    let targetYaw = 0, targetPitch = 0, targetFov = 75;
+    // Camera angles (radians / degrees) — 62° default architectural FOV avoids wide-angle stretching
+    const DEFAULT_FOV = 62;
+    let yaw = 0, pitch = 0, fov = DEFAULT_FOV;
+    let targetYaw = 0, targetPitch = 0, targetFov = DEFAULT_FOV;
     let isDragging = false, lastX = 0, lastY = 0;
 
     // =========================================================================
-    // 2. Pure WebGL Equirectangular 360° Renderer (Zero external dependencies)
+    // 2. Pure WebGL Rectilinear 360° Renderer (with Rectilinear 2D fallback)
     // =========================================================================
     const canvas = document.getElementById("viewer");
-    const gl = canvas.getContext("webgl", { antialias: true, preserveDrawingBuffer: false });
+    const gl = canvas.getContext("webgl", { antialias: true, preserveDrawingBuffer: false })
+            || canvas.getContext("experimental-webgl", { antialias: true, preserveDrawingBuffer: false });
+    const ctx2d = gl ? null : canvas.getContext("2d");
+    let src2dData = null, src2dW = 0, src2dH = 0;
+    let off2dCanvas = null, off2dCtx = null, off2dImgData = null, off2dU32 = null;
+    let last2dYaw = NaN, last2dPitch = NaN, last2dFov = NaN, last2dRes = 0, src2dDirty = false;
+    let uYaw = null, uPitch = null, uFov = null, uAspect = null, texture = null;
 
-    const VS_SRC = `
-      attribute vec2 aPos;
-      varying vec2 vUv;
-      void main() {
-        vUv = aPos;
-        gl_Position = vec4(aPos, 0.0, 1.0);
+    if (gl) {
+      const VS_SRC = `
+        attribute vec2 aPos;
+        varying vec2 vUv;
+        void main() {
+          vUv = aPos;
+          gl_Position = vec4(aPos, 0.0, 1.0);
+        }
+      `;
+      const FS_SRC = `
+        precision highp float;
+        varying vec2 vUv;
+        uniform sampler2D uTex;
+        uniform float uYaw;
+        uniform float uPitch;
+        uniform float uFov;
+        uniform float uAspect;
+        const float PI = 3.14159265359;
+
+        void main() {
+          float halfH = tan(radians(uFov) * 0.5);
+          vec3 dir = normalize(vec3(vUv.x * halfH * uAspect, vUv.y * halfH, 1.0));
+
+          // Pitch around X
+          float cp = cos(uPitch), sp = sin(uPitch);
+          dir = vec3(dir.x, dir.y * cp - dir.z * sp, dir.y * sp + dir.z * cp);
+
+          // Yaw around Y
+          float cy = cos(uYaw), sy = sin(uYaw);
+          dir = vec3(dir.x * cy + dir.z * sy, dir.y, -dir.x * sy + dir.z * cy);
+
+          float lon = atan(dir.x, dir.z);
+          float lat = asin(clamp(dir.y, -1.0, 1.0));
+
+          vec2 texUv = vec2(0.5 + lon / (2.0 * PI), 0.5 - lat / PI);
+          gl_FragColor = texture2D(uTex, texUv);
+        }
+      `;
+
+      function compileShader(type, src) {
+        const sh = gl.createShader(type);
+        gl.shaderSource(sh, src);
+        gl.compileShader(sh);
+        if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+          console.error(gl.getShaderInfoLog(sh));
+        }
+        return sh;
       }
-    `;
-    const FS_SRC = `
-      precision highp float;
-      varying vec2 vUv;
-      uniform sampler2D uTex;
-      uniform float uYaw;
-      uniform float uPitch;
-      uniform float uFov;
-      uniform float uAspect;
-      const float PI = 3.14159265359;
 
-      void main() {
-        float halfH = tan(radians(uFov) * 0.5);
-        vec3 dir = normalize(vec3(vUv.x * halfH * uAspect, vUv.y * halfH, 1.0));
+      const prog = gl.createProgram();
+      gl.attachShader(prog, compileShader(gl.VERTEX_SHADER, VS_SRC));
+      gl.attachShader(prog, compileShader(gl.FRAGMENT_SHADER, FS_SRC));
+      gl.linkProgram(prog);
+      gl.useProgram(prog);
 
-        // Pitch around X
-        float cp = cos(uPitch), sp = sin(uPitch);
-        dir = vec3(dir.x, dir.y * cp - dir.z * sp, dir.y * sp + dir.z * cp);
+      const quadBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+      const aPos = gl.getAttribLocation(prog, "aPos");
+      gl.enableVertexAttribArray(aPos);
+      gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
 
-        // Yaw around Y
-        float cy = cos(uYaw), sy = sin(uYaw);
-        dir = vec3(dir.x * cy + dir.z * sy, dir.y, -dir.x * sy + dir.z * cy);
+      uYaw = gl.getUniformLocation(prog, "uYaw");
+      uPitch = gl.getUniformLocation(prog, "uPitch");
+      uFov = gl.getUniformLocation(prog, "uFov");
+      uAspect = gl.getUniformLocation(prog, "uAspect");
 
-        float lon = atan(dir.x, dir.z);
-        float lat = asin(clamp(dir.y, -1.0, 1.0));
-
-        vec2 texUv = vec2(0.5 + lon / (2.0 * PI), 0.5 - lat / PI);
-        gl_FragColor = texture2D(uTex, texUv);
-      }
-    `;
-
-    function compileShader(type, src) {
-      const sh = gl.createShader(type);
-      gl.shaderSource(sh, src);
-      gl.compileShader(sh);
-      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-        console.error(gl.getShaderInfoLog(sh));
-      }
-      return sh;
+      texture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      // 1x1 dark placeholder
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([15, 23, 36, 255]));
     }
 
-    const prog = gl.createProgram();
-    gl.attachShader(prog, compileShader(gl.VERTEX_SHADER, VS_SRC));
-    gl.attachShader(prog, compileShader(gl.FRAGMENT_SHADER, FS_SRC));
-    gl.linkProgram(prog);
-    gl.useProgram(prog);
-
-    const quadBuf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
-    const aPos = gl.getAttribLocation(prog, "aPos");
-    gl.enableVertexAttribArray(aPos);
-    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
-
-    const uYaw = gl.getUniformLocation(prog, "uYaw");
-    const uPitch = gl.getUniformLocation(prog, "uPitch");
-    const uFov = gl.getUniformLocation(prog, "uFov");
-    const uAspect = gl.getUniformLocation(prog, "uAspect");
-
-    const texture = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    // 1x1 dark placeholder
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([15, 23, 36, 255]));
-
     function uploadImageToTexture(img) {
-      gl.bindTexture(gl.TEXTURE_2D, texture);
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+      if (gl) {
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+      } else if (ctx2d) {
+        const iw = img.naturalWidth || img.width;
+        const ih = img.naturalHeight || img.height;
+        const sw = Math.min(2048, iw);
+        const sh = Math.max(1, Math.round(ih * (sw / iw)));
+        const tmp = document.createElement("canvas");
+        tmp.width = sw;
+        tmp.height = sh;
+        const tctx = tmp.getContext("2d");
+        tctx.drawImage(img, 0, 0, sw, sh);
+        const id = tctx.getImageData(0, 0, sw, sh);
+        src2dData = new Uint32Array(id.data.buffer);
+        src2dW = sw;
+        src2dH = sh;
+        src2dDirty = true;
+      }
+    }
+
+    function renderRectilinear2D(targetW) {
+      const cw = canvas.width, ch = canvas.height;
+      const rw = Math.min(cw, targetW);
+      const rh = Math.max(1, Math.round(rw * (ch / Math.max(1, cw))));
+      if (!off2dCanvas) {
+        off2dCanvas = document.createElement("canvas");
+        off2dCtx = off2dCanvas.getContext("2d");
+      }
+      if (off2dCanvas.width !== rw || off2dCanvas.height !== rh) {
+        off2dCanvas.width = rw;
+        off2dCanvas.height = rh;
+        off2dImgData = off2dCtx.createImageData(rw, rh);
+        off2dU32 = new Uint32Array(off2dImgData.data.buffer);
+      }
+      const aspect = rw / rh;
+      const halfH = Math.tan((fov * Math.PI) / 360);
+      const halfW = halfH * aspect;
+      const cp = Math.cos(pitch), sp = Math.sin(pitch);
+      const cy = Math.cos(yaw), sy = Math.sin(yaw);
+      const invTwoPi = 1 / (2 * Math.PI);
+      const invPi = 1 / Math.PI;
+      const sw = src2dW, sh = src2dH, shMax = sh - 1;
+      const src = src2dData, dst = off2dU32;
+
+      let idx = 0;
+      for (let py = 0; py < rh; py++) {
+        const vy = (1 - ((py + 0.5) / rh) * 2) * halfH;
+        const vySqPlus1 = vy * vy + 1;
+        const dy1Base = vy * cp - sp;
+        const dz1Base = vy * sp + cp;
+        for (let px = 0; px < rw; px++) {
+          const vx = (((px + 0.5) / rw) * 2 - 1) * halfW;
+          const invLen = 1 / Math.sqrt(vx * vx + vySqPlus1);
+          const dx2 = vx * cy + dz1Base * sy;
+          const dz2 = -vx * sy + dz1Base * cy;
+          const dy2 = dy1Base * invLen;
+          const lon = Math.atan2(dx2, dz2);
+          const lat = Math.asin(dy2 > 1 ? 1 : (dy2 < -1 ? -1 : dy2));
+          let su = Math.floor((0.5 + lon * invTwoPi) * sw) % sw;
+          if (su < 0) su += sw;
+          let sv = Math.floor((0.5 - lat * invPi) * sh);
+          if (sv < 0) sv = 0; else if (sv > shMax) sv = shMax;
+          dst[idx++] = src[sv * sw + su];
+        }
+      }
+      off2dCtx.putImageData(off2dImgData, 0, 0);
+      ctx2d.imageSmoothingEnabled = true;
+      ctx2d.drawImage(off2dCanvas, 0, 0, cw, ch);
+      last2dYaw = yaw; last2dPitch = pitch; last2dFov = fov; last2dRes = rw; src2dDirty = false;
     }
 
     function resizeCanvas() {
@@ -536,7 +608,8 @@
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
         canvas.height = h;
-        gl.viewport(0, 0, w, h);
+        if (gl) gl.viewport(0, 0, w, h);
+        src2dDirty = true;
       }
     }
     window.addEventListener("resize", resizeCanvas);
@@ -550,11 +623,27 @@
       pitch += (targetPitch - pitch) * 0.16;
       fov += (targetFov - fov) * 0.18;
 
-      gl.uniform1f(uYaw, yaw);
-      gl.uniform1f(uPitch, pitch);
-      gl.uniform1f(uFov, fov);
-      gl.uniform1f(uAspect, canvas.width / Math.max(1, canvas.height));
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      if (gl) {
+        gl.uniform1f(uYaw, yaw);
+        gl.uniform1f(uPitch, pitch);
+        gl.uniform1f(uFov, fov);
+        gl.uniform1f(uAspect, canvas.width / Math.max(1, canvas.height));
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      } else if (ctx2d && src2dData) {
+        const moving = isDragging || autoRotate ||
+          Math.abs(targetYaw - yaw) > 0.001 ||
+          Math.abs(targetPitch - pitch) > 0.001 ||
+          Math.abs(targetFov - fov) > 0.05;
+        const desiredW = moving ? 440 : 960;
+        const changed = src2dDirty ||
+          Math.abs(yaw - last2dYaw) > 0.0005 ||
+          Math.abs(pitch - last2dPitch) > 0.0005 ||
+          Math.abs(fov - last2dFov) > 0.02 ||
+          (!moving && last2dRes < Math.min(canvas.width, desiredW));
+        if (changed) {
+          renderRectilinear2D(desiredW);
+        }
+      }
 
       const degYaw = ((Math.round(yaw * 180 / Math.PI) % 360) + 360) % 360;
       document.getElementById("hud-readout").textContent =
@@ -568,7 +657,7 @@
     // 3. Pointer / Touch (Single Drag + Two-Finger Pinch Zoom) / Wheel / Keyboard
     // =========================================================================
     const activePointers = new Map();
-    let pinchStartDist = 0, pinchStartFov = 75;
+    let pinchStartDist = 0, pinchStartFov = DEFAULT_FOV;
 
     canvas.addEventListener("pointerdown", e => {
       activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -593,7 +682,7 @@
         const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
         if (pinchStartDist > 10) {
           const ratio = pinchStartDist / Math.max(10, dist);
-          targetFov = Math.max(32, Math.min(105, pinchStartFov * ratio));
+          targetFov = Math.max(30, Math.min(90, pinchStartFov * ratio));
         }
         return;
       }
@@ -625,7 +714,7 @@
       if (e.shiftKey || e.ctrlKey) {
         goRelative(e.deltaY > 0 ? 1 : -1);
       } else {
-        targetFov = Math.max(32, Math.min(105, targetFov + e.deltaY * 0.045));
+        targetFov = Math.max(30, Math.min(90, targetFov + e.deltaY * 0.045));
       }
     }, { passive: false });
 
@@ -651,7 +740,7 @@
     }, { passive: false });
     canvas.addEventListener("dblclick", () => {
       targetPitch = 0;
-      targetFov = 75;
+      targetFov = DEFAULT_FOV;
     });
 
     window.addEventListener("keydown", e => {
@@ -661,8 +750,8 @@
       else if (e.key === " ") { e.preventDefault(); toggleAutoRotate(); }
       else if (e.key === "m" || e.key === "M") toggleMapPanel();
       else if (e.key === "f" || e.key === "F") toggleFullscreen();
-      else if (e.key === "+" || e.key === "=") targetFov = Math.max(32, targetFov - 6);
-      else if (e.key === "-" || e.key === "_") targetFov = Math.min(105, targetFov + 6);
+      else if (e.key === "+" || e.key === "=") targetFov = Math.max(30, targetFov - 6);
+      else if (e.key === "-" || e.key === "_") targetFov = Math.min(90, targetFov + 6);
     });
 
     // =========================================================================
@@ -836,7 +925,7 @@
         pin.style.top = st.my + "%";
         pin.style.background = z.color;
         pin.textContent = String(st.id);
-        pin.title = `#${pad3(st.id)} ${st.title} (${st.time})`;
+        pin.title = st.time ? `#${pad3(st.id)} ${st.title} (${st.time})` : `#${pad3(st.id)} ${st.title}`;
         pin.onclick = (e) => {
           if (editPinMode) return;
           e.stopPropagation();
